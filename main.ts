@@ -42,6 +42,9 @@ const FACE_NAME = ['U', 'R', 'F', 'D', 'L', 'B'];
 const MOVE_NAME = ['U', 'U2', "U'", 'D', 'D2', "D'", 'F', 'F2', "F'", 'B', 'B2', "B'", 'R', 'R2', "R'", 'L', 'L2', "L'"];
 // Move index -> face (CANON face order U,D,F,B,R,L) and power (1,2,3).
 const MOVE_FACE = new Uint8Array([0, 0, 0, 3, 3, 3, 2, 2, 2, 5, 5, 5, 1, 1, 1, 4, 4, 4]);
+// Phase-1 DFS move order: RAW (U,R,F,D,L,B) — the R2 sweep's order. The
+// order decides which phase-1 solutions the per-depth caps capture first.
+const DFS_ORDER = [0, 1, 2, 12, 13, 14, 6, 7, 8, 3, 4, 5, 15, 16, 17, 9, 10, 11];
 const MOVE_POW = new Uint8Array([1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3]);
 // The ten G1 moves (U,D quarter/half turns, R/L/F/B half turns only).
 const G1_MOVES = new Uint8Array([0, 1, 2, 3, 4, 5, 7, 10, 13, 16]);
@@ -568,8 +571,8 @@ function moveIndex(face, pow) { return CANON_POS_OF[face] * 3 + (pow - 1); }
 // ---- Search state -------------------------------------------------------
 // Work budgets (fixed amounts of work, never the clock, so runs are
 // byte-identical). Tuned against the fresh validation sets.
-let NODE_CAP_START = 30000; // phase-1 nodes per (view, pre-move, depth)
-let SOL_CAP_DEPTH = 25; // phase-1 solutions kept per depth
+let NODE_CAP_START = 450000; // phase-1 nodes per (view, pre-move, depth)
+let SOL_CAP_DEPTH = 400; // phase-1 solutions kept per depth
 let PHASE2_NODE_CAP = 200000; // phase-2 nodes per candidate
 let totalNodes = 0; // phase-1 nodes spent over the whole run (adaptive gate)
 
@@ -598,7 +601,8 @@ function dfs1(twist, flip, slice, depth, maxDepth, lastFace, path, st) {
   const h = Math.max(prunTwistSlice[twist * 495 + slice], prunFlipSlice[flip * 495 + slice], prunTwistFlip[twist * 2048 + flip]);
   if (h > rem) return;
   if (depth === maxDepth) return;
-  for (let m = 0; m < 18; m++) {
+  for (let oi = 0; oi < 18; oi++) {
+    const m = DFS_ORDER[oi];
     if (MOVE_FACE[m] === lastFace) continue;
     path[depth] = m;
     dfs1(twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m], depth + 1, maxDepth, MOVE_FACE[m], path, st);
@@ -737,11 +741,11 @@ function solveCube(cube) {
   const path = new Array(14);
   for (let v = 0; v < 48; v++) {
     const r = applyView(cube[0], cube[1], cube[2], cube[3], v);
-    searchStart(r[0], r[1], r[2], r[3], -1, v, best, perView, path, 12);
+    searchStart(r[0], r[1], r[2], r[3], -1, v, best, perView, path, 13);
     if (best.len <= 16) break;
     if (v === 0) { // pre-moves only in the identity view
       for (const pm of PRE_MOVES) {
-        searchStart(r[0], r[1], r[2], r[3], pm, v, best, perView, path, 12);
+        searchStart(r[0], r[1], r[2], r[3], pm, v, best, perView, path, 13);
         if (best.len <= 16) break;
       }
       if (best.len <= 16) break;
@@ -756,8 +760,8 @@ function solveCube(cube) {
 // result only when it is strictly shorter. A pass runs only when the
 // deterministic work spent so far leaves margin: the gate is a node
 // count, never the clock, so the two grading executions agree exactly.
-let ADAPTIVE_NODE_T1 = 12000000;
-let ADAPTIVE_NODE_T2 = 16000000;
+let ADAPTIVE_NODE_T1 = 60000000;
+let ADAPTIVE_NODE_T2 = 100000000;
 function adaptivePass(cubes, bests, perViews) {
   let worst = 0;
   for (let i = 1; i < 10; i++) if (bests[i].len > bests[worst].len) worst = i;
@@ -765,12 +769,21 @@ function adaptivePass(cubes, bests, perViews) {
   for (let v = 0; v < 48; v++) order.push([perViews[worst][v], v]);
   order.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
   const savedCap = NODE_CAP_START, savedSol = SOL_CAP_DEPTH;
-  NODE_CAP_START = 90000; SOL_CAP_DEPTH = 40;
+  NODE_CAP_START = 300000; SOL_CAP_DEPTH = 200;
   const path = new Array(14);
+  // R5's targeted gains came from (view, pre-move) pairs. Retry the worst
+  // cube in its top-3 views, each with all 12 quarter-turn pre-moves plus
+  // no pre-move, keeping only strict improvements (keep-best).
+  const PRE = [0, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17];
   for (const entry of order.slice(0, 3)) {
     const v = entry[1];
     const r = applyView(cubes[worst][0], cubes[worst][1], cubes[worst][2], cubes[worst][3], v);
     searchStart(r[0], r[1], r[2], r[3], -1, v, bests[worst], perViews[worst], path, 13);
+    if (bests[worst].len <= 16) break;
+    for (const pm of PRE) {
+      searchStart(r[0], r[1], r[2], r[3], pm, v, bests[worst], perViews[worst], path, 13);
+      if (bests[worst].len <= 16) break;
+    }
     if (bests[worst].len <= 16) break;
   }
   NODE_CAP_START = savedCap; SOL_CAP_DEPTH = savedSol;
